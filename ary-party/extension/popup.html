@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="popup.css"></head>
+<body>
+  <main>
+    <header><div class="mark">▶</div><div><h1>ARY Party</h1><p>Watch together, wherever you are.</p></div></header>
+    <section id="connect">
+      <button id="create" class="primary">Create a room</button>
+      <div class="split"><span></span> OR <span></span></div>
+      <label for="room">Join with room code</label>
+      <input id="room" maxlength="8" placeholder="e.g. K7M4Q2">
+      <button id="join">Join room</button>
+      <p class="hint">Both people must open the same ARY Plus episode first.</p>
+      <p id="error" class="error"></p>
+    </section>
+    <section id="active" hidden>
+      <div class="roomline"><span>ROOM CODE</span><strong id="roomcode"></strong><button id="copy" title="Copy room code">Copy</button></div>
+      <p id="status" class="status">Connecting…</p>
+      <p class="hint">Keep the ARY Plus tab open. Playback controls and chat are available in the page overlay.</p>
+      <button id="leave" class="danger">Leave room</button>
+    </section>
+    <footer>Private room codes are like keys. Only share yours with your friend.</footer>
+  </main>
+  <script src="popup.js"></script>
+</body></html>

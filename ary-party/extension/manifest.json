@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "ARY Party",
+  "version": "0.1.0",
+  "description": "Private watch rooms with playback sync and chat for ARY Plus.",
+  "permissions": ["activeTab", "storage"],
+  "host_permissions": ["https://aryplus.tv/*", "https://www.aryplus.tv/*", "https://*.aryplus.tv/*", "wss://YOUR-SERVER-HOST/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ARY Party"
+  },
+  "content_scripts": [{
+    "matches": ["https://aryplus.tv/*", "https://www.aryplus.tv/*", "https://*.aryplus.tv/*"],
+    "js": ["config.js", "content.js"],
+    "run_at": "document_idle"
+  }]
+}
