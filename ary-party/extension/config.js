@@ -1,3 +1,3 @@
 // After deploying the server, replace this with its secure WebSocket URL.
 // Example: wss://ary-party-server.onrender.com
-globalThis.ARY_PARTY_SERVER = "wss://YOUR-SERVER-HOST";
+globalThis.ARY_PARTY_SERVER = "wss://watchparty-ext.onrender.com/";
