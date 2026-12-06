@@ -1,140 +1,557 @@
 (() => {
-  if (window.__ARY_PARTY_INSTALLED__) return;
-  window.__ARY_PARTY_INSTALLED__ = true;
+  // A newer copy of this script (e.g. injected again after the extension reloads) replaces older ones.
+  const TEARDOWN_EVENT = "ary-party:teardown";
+  document.dispatchEvent(new CustomEvent(TEARDOWN_EVENT));
 
-  let socket = null, roomCode = null, isHost = false, applyingRemote = false;
-  let syncTimer = null, lastSyncAt = 0;
-  let panel = null, chatLog = null, chatInput = null, statusEl = null;
-  const server = globalThis.ARY_PARTY_SERVER;
+  const SERVER = String(globalThis.ARY_PARTY_SERVER || "").replace(/\/+$/, "");
+  const SESSION_KEY = "aryParty.session";
+  const CLIENT_KEY = "aryParty.clientId";
+  const COLLAPSED_KEY = "aryPartySidebarCollapsed";
+  const SIDEBAR_WIDTH = 340;
+  const HEARTBEAT_MS = 2000;
+  const COMMAND_TOLERANCE = 0.5;   // s of drift accepted after someone's play/pause/seek
+  const HEARTBEAT_TOLERANCE = 1.2; // s of drift accepted during normal playback
+  const LOCAL_SEEK_MIN = 1.0;      // a local seek closer than this to the room position is not an action
+  const JOIN_TIMEOUT_MS = 60000;   // free hosts can take ~30-50 s to wake up
 
-  function video() { return document.querySelector("video"); }
-  function setStatus(s) { if (statusEl) statusEl.textContent = s; }
+  let ws = null, connected = false, session = null, me = null, leaderId = null, members = [];
+  let roomState = null, roomSeq = 0, awaitingEchoUntil = 0;
+  let pendingJoin = null, creating = false, reconnectTimer = null, reconnectDelay = 1000;
+  let heartbeatTimer = null, clockTimer = null, videoTimer = null, seekTimer = null;
+  let clockSamples = [], clockOffset = 0;
+  let video = null, ignoreSeekUntil = 0;
+  let ui = null, collapsed = false, unread = 0;
 
-  function ensurePanel() {
-    if (panel) return;
-    panel = document.createElement("div");
-    panel.id = "ary-party-panel";
-    panel.innerHTML = `
-      <div class="ap-head"><b>▶ ARY Party</b><span id="ap-status">Not connected</span><button id="ap-min">−</button></div>
-      <div class="ap-room">Room <strong id="ap-code">—</strong><button id="ap-copy">Copy</button></div>
-      <div class="ap-chat" id="ap-chat"><div class="ap-system">Your watch-party chat appears here.</div></div>
-      <form id="ap-form"><input id="ap-input" maxlength="500" placeholder="Message your friend…" autocomplete="off"><button>Send</button></form>
-    `;
-    const style = document.createElement("style");
-    style.textContent = `
-      #ary-party-panel{position:fixed;z-index:2147483647;right:18px;bottom:18px;width:310px;height:390px;background:#111827;color:#f8fafc;border:1px solid #475569;border-radius:14px;box-shadow:0 12px 40px #0008;font:13px system-ui;display:flex;flex-direction:column;overflow:hidden}
-      #ary-party-panel *{box-sizing:border-box}#ary-party-panel .ap-head{display:flex;align-items:center;gap:8px;padding:11px;background:#1f2937}
-      #ary-party-panel .ap-head b{font-size:14px}#ary-party-panel #ap-status{font-size:10px;color:#86efac;flex:1}
-      #ary-party-panel button{border:0;border-radius:7px;padding:6px 9px;background:#4f46e5;color:white;cursor:pointer}
-      #ary-party-panel #ap-min{background:#374151;font-size:17px;padding:2px 9px}
-      #ary-party-panel .ap-room{padding:8px 11px;background:#172033;display:flex;align-items:center;gap:8px;color:#cbd5e1}
-      #ary-party-panel .ap-room strong{letter-spacing:2px;flex:1;color:white}
-      #ary-party-panel .ap-room button{font-size:10px}
-      #ary-party-panel .ap-chat{padding:10px;flex:1;overflow:auto;display:flex;flex-direction:column;gap:7px}
-      #ary-party-panel .ap-system{text-align:center;color:#94a3b8;font-size:11px;padding:8px}
-      #ary-party-panel .ap-msg{max-width:90%;background:#263449;padding:7px 9px;border-radius:9px;overflow-wrap:anywhere}
-      #ary-party-panel .ap-msg small{display:block;color:#a5b4fc;font-size:10px;margin-bottom:3px}
-      #ary-party-panel #ap-form{display:flex;gap:6px;padding:9px;border-top:1px solid #334155}
-      #ary-party-panel #ap-input{min-width:0;flex:1;background:#1f2937;border:1px solid #475569;color:white;border-radius:8px;padding:9px;font:12px system-ui}
-      #ary-party-panel.ap-collapsed{height:auto}#ary-party-panel.ap-collapsed .ap-room,#ary-party-panel.ap-collapsed .ap-chat,#ary-party-panel.ap-collapsed #ap-form{display:none}
-    `;
-    document.documentElement.append(style, panel);
-    chatLog = panel.querySelector("#ap-chat");
-    chatInput = panel.querySelector("#ap-input");
-    statusEl = panel.querySelector("#ap-status");
-    panel.querySelector("#ap-code").textContent = roomCode || "—";
-    panel.querySelector("#ap-min").onclick = () => panel.classList.toggle("ap-collapsed");
-    panel.querySelector("#ap-copy").onclick = () => navigator.clipboard.writeText(roomCode || "");
-    panel.querySelector("#ap-form").onsubmit = (e) => {
-      e.preventDefault();
-      const message = chatInput.value.trim();
-      if (!message || !socket || socket.readyState !== WebSocket.OPEN) return;
-      socket.send(JSON.stringify({type:"chat", message}));
-      chatInput.value = "";
-    };
-  }
-
-  function addChat(name, message, system=false) {
-    if (!chatLog) ensurePanel();
-    const el = document.createElement("div");
-    el.className = system ? "ap-system" : "ap-msg";
-    if (system) el.textContent = message;
-    else {
-      const who = document.createElement("small"); who.textContent = name || "Friend";
-      const body = document.createElement("div"); body.textContent = message;
-      el.append(who, body);
-    }
-    chatLog.append(el); chatLog.scrollTop = chatLog.scrollHeight;
-  }
-
-  function sendState(force=false) {
-    const v = video();
-    if (!isHost || !v || !socket || socket.readyState !== WebSocket.OPEN || applyingRemote) return;
-    const now = Date.now();
-    if (!force && now-lastSyncAt < 500) return;
-    lastSyncAt = now;
-    socket.send(JSON.stringify({type:"sync", state:{time:v.currentTime, paused:v.paused, rate:v.playbackRate, sentAt:now}}));
-  }
-
-  async function applyState(state) {
-    const v = video();
-    if (!v || isHost || !state) return;
-    applyingRemote = true;
+  const clientId = (() => {
     try {
-      const expected = Math.max(0, state.time + (state.paused ? 0 : (Date.now()-state.sentAt)/1000 * (state.rate || 1)));
-      if (Number.isFinite(expected) && Math.abs(v.currentTime-expected) > 1.1) v.currentTime = Math.min(expected, Number.isFinite(v.duration) ? v.duration : expected);
-      if (state.paused && !v.paused) v.pause();
-      else if (!state.paused && v.paused) { try { await v.play(); } catch {} }
-    } finally { setTimeout(()=>{applyingRemote=false;},150); }
+      let id = sessionStorage.getItem(CLIENT_KEY);
+      if (!id) { id = crypto.randomUUID(); sessionStorage.setItem(CLIENT_KEY, id); }
+      return id;
+    } catch { return crypto.randomUUID(); }
+  })();
+
+  /* ---------------- helpers ---------------- */
+
+  const serverNow = () => Date.now() + clockOffset;
+  const isLeader = () => !!me && leaderId === me.id;
+  const userInitiated = () => !navigator.userActivation || navigator.userActivation.isActive;
+  const cleanName = n => String(n || "").replace(/\s+/g, " ").trim().slice(0, 24);
+
+  function fmt(t) {
+    t = Math.max(0, Math.floor(t || 0));
+    const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = String(t % 60).padStart(2, "0");
+    return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
   }
 
-  function connectRoom(code, host) {
-    if (!server || server.includes("YOUR-SERVER-HOST")) throw new Error("Server not configured. Follow the README to deploy the ARY Party server and set config.js.");
-    if (socket) socket.close();
-    roomCode = code; isHost = host; ensurePanel();
-    panel.querySelector("#ap-code").textContent = code;
-    setStatus("Connecting…");
-    socket = new WebSocket(server);
-    socket.onopen = () => socket.send(JSON.stringify({type:"join", room:code, role:host?"host":"guest"}));
-    socket.onmessage = async (event) => {
-      let data; try { data=JSON.parse(event.data); } catch { return; }
-      if (data.type==="joined") {
-        setStatus(isHost ? "Room ready · You are host" : "Connected · Guest");
-        addChat("ARY Party", isHost ? "Room created. Share the code with your friend." : "You joined the room.", true);
-        if (data.state) applyState(data.state);
-        if (syncTimer) clearInterval(syncTimer);
-        if (isHost) { sendState(true); syncTimer=setInterval(()=>sendState(true),2500); }
-      } else if (data.type==="sync") applyState(data.state);
-      else if (data.type==="chat") addChat(data.name, data.message);
-      else if (data.type==="peer") addChat("ARY Party", data.joined ? "Your friend joined." : "Your friend disconnected.", true);
-      else if (data.type==="error") { setStatus("Error"); addChat("ARY Party", data.message, true); }
-    };
-    socket.onclose = () => { setStatus("Disconnected"); if(syncTimer)clearInterval(syncTimer); };
-    socket.onerror = () => setStatus("Connection error");
-    const attach = () => {
-      const v = video(); if (!v) return false;
-      ["play","pause","seeked"].forEach(ev=>v.addEventListener(ev,()=>{if(isHost&&!applyingRemote)sendState(true);}));
-      v.addEventListener("ratechange",()=>{if(isHost&&!applyingRemote)sendState(true);});
-      return true;
-    };
-    if (!attach()) {
-      const obs = new MutationObserver(()=>{if(attach())obs.disconnect();});
-      obs.observe(document.documentElement,{childList:true,subtree:true});
-      setTimeout(()=>obs.disconnect(),30000);
+  function loadSession() { try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null"); } catch { return null; } }
+  function saveSession() {
+    try { session ? sessionStorage.setItem(SESSION_KEY, JSON.stringify(session)) : sessionStorage.removeItem(SESSION_KEY); } catch {}
+  }
+
+  function send(obj) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
+
+  /* ---------------- clock sync ---------------- */
+  // Estimate (server clock − local clock) from the lowest-latency ping, so playback positions can be
+  // timestamped in server time and extrapolated correctly even if the two PCs' clocks disagree.
+
+  function pingClock() { send({ type: "time", t0: Date.now() }); }
+  function onTime(msg) {
+    const t1 = Date.now(), rtt = t1 - msg.t0;
+    if (!(rtt >= 0 && rtt < 10000) || typeof msg.server !== "number") return;
+    clockSamples.push({ rtt, offset: msg.server + rtt / 2 - t1 });
+    if (clockSamples.length > 10) clockSamples.shift();
+    clockOffset = clockSamples.reduce((a, b) => (b.rtt < a.rtt ? b : a)).offset;
+  }
+
+  /* ---------------- video ---------------- */
+
+  const VIDEO_EVENTS = ["play", "pause", "seeked", "ratechange"];
+  const area = v => { const r = v.getBoundingClientRect(); return r.width * r.height; };
+
+  function findVideo() {
+    // Stick with the bound video while it is still on the page; otherwise prefer the visible video
+    // with the longest duration (the episode rather than a short ad), then the largest.
+    if (video && video.isConnected && area(video) > 0) return video;
+    const vids = [...document.querySelectorAll("video")];
+    if (!vids.length) return null;
+    const dur = v => (Number.isFinite(v.duration) ? v.duration : 0);
+    return vids.sort((a, b) => (area(b) > 0) - (area(a) > 0) || dur(b) - dur(a) || area(b) - area(a))[0];
+  }
+
+  function bindVideo(v) {
+    if (video === v) return;
+    if (video) VIDEO_EVENTS.forEach(ev => video.removeEventListener(ev, onLocalEvent));
+    video = v;
+    if (!v) return;
+    VIDEO_EVENTS.forEach(ev => v.addEventListener(ev, onLocalEvent));
+    if (connected) roomState ? applyRoomState(roomState, COMMAND_TOLERANCE) : sendInit();
+  }
+  const watchVideo = () => bindVideo(findVideo());
+
+  function expectedTime(state) {
+    if (state.paused) return state.time;
+    return state.time + (Math.max(0, serverNow() - state.at) / 1000) * (state.rate || 1);
+  }
+
+  function localState() {
+    return { time: video.currentTime, paused: video.paused, rate: video.playbackRate, at: serverNow() };
+  }
+
+  async function applyRoomState(state, tolerance) {
+    const v = video;
+    if (!v || !state) return;
+    if (Math.abs(v.playbackRate - state.rate) > 0.001) v.playbackRate = state.rate;
+    let target = expectedTime(state);
+    if (Number.isFinite(v.duration)) target = Math.min(target, Math.max(0, v.duration - 0.25));
+    if (Math.abs(v.currentTime - target) > tolerance) {
+      ignoreSeekUntil = Date.now() + 4000; // our own seek must not be re-broadcast
+      v.currentTime = target;
+    }
+    if (state.paused) {
+      if (!v.paused) v.pause();
+      showBlocked(false);
+    } else if (v.paused) {
+      try { await v.play(); showBlocked(false); }
+      catch (e) { if (e && e.name === "NotAllowedError") showBlocked(true); }
+    } else showBlocked(false);
+  }
+
+  // Local play/pause/seek/speed changes made by this person are shared with the room.
+  // Changes caused by applying someone else's action (or by the site itself, without a user
+  // gesture) are filtered out so they are never echoed back.
+  function onLocalEvent(e) {
+    if (!connected || !video) return;
+    if (e.type === "seeked" && Date.now() < ignoreSeekUntil) { ignoreSeekUntil = 0; return; }
+    if (!userInitiated()) return;
+    if (e.type === "play" || e.type === "pause") {
+      if (roomState && roomState.paused === video.paused) return;
+      clearTimeout(seekTimer); seekTimer = null; // play/pause carries the position anyway
+      sendCommand(video.paused ? "pause" : "play");
+    } else if (e.type === "ratechange") {
+      if (roomState && Math.abs(roomState.rate - video.playbackRate) < 0.001) return;
+      sendCommand("rate");
+    } else if (e.type === "seeked") {
+      clearTimeout(seekTimer); // dragging the scrubber fires many seeks; send the last one
+      seekTimer = setTimeout(() => {
+        seekTimer = null;
+        if (!video || (roomState && Math.abs(expectedTime(roomState) - video.currentTime) < LOCAL_SEEK_MIN)) return;
+        sendCommand("seek");
+      }, 250);
     }
   }
 
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (msg?.kind !== "ARY_PARTY_COMMAND") return;
-    try {
-      if (msg.action==="create") connectRoom(msg.room,true);
-      else if (msg.action==="join") connectRoom(msg.room,false);
-      else if (msg.action==="leave") {
-        if(socket)socket.close(); socket=null; roomCode=null; isHost=false;
-        if(syncTimer)clearInterval(syncTimer); if(panel)panel.remove(); panel=null;
+  function sendCommand(action) {
+    if (!video) return;
+    roomState = localState();
+    awaitingEchoUntil = Date.now() + 3000; // ignore heartbeats that predate this action
+    send({ type: "sync", action, state: roomState });
+  }
+
+  function sendInit() { if (video && !roomState) send({ type: "sync", action: "init", state: localState() }); }
+
+  function sendHeartbeat() {
+    const v = video;
+    // Sent while paused too, so anyone whose player changed on its own (not shared) is put back.
+    if (!connected || !isLeader() || !v || !roomState || Date.now() < awaitingEchoUntil) return;
+    if (v.paused !== roomState.paused || v.seeking || Math.abs(v.playbackRate - roomState.rate) > 0.001) return;
+    if (!v.paused && v.readyState < 3) return; // buffering: don't drag everyone back
+    roomState = localState();
+    send({ type: "heartbeat", seq: roomSeq, state: roomState });
+  }
+
+  /* ---------------- connection ---------------- */
+
+  function stopTimers() {
+    clearInterval(heartbeatTimer); clearInterval(clockTimer); clearTimeout(seekTimer);
+    heartbeatTimer = clockTimer = seekTimer = null;
+  }
+
+  function dropSocket() {
+    if (!ws) return;
+    const old = ws; ws = null; // detach first so a late close event can't touch the new connection
+    old.onopen = old.onmessage = old.onclose = old.onerror = null;
+    try { old.close(); } catch {}
+  }
+
+  function connect(intent) {
+    clearTimeout(reconnectTimer);
+    dropSocket();
+    stopTimers();
+    connected = false;
+    setStatus("Connecting…", "pending");
+    const sock = new WebSocket(SERVER);
+    ws = sock;
+    sock.onopen = () => {
+      clockSamples = [];
+      for (let i = 0; i < 5; i++) setTimeout(() => { if (ws === sock) pingClock(); }, i * 200);
+      clockTimer = setInterval(pingClock, 20000);
+      send({ ...intent, name: session.name, clientId });
+    };
+    sock.onmessage = e => { let msg; try { msg = JSON.parse(e.data); } catch { return; } onMessage(msg); };
+    sock.onclose = e => {
+      ws = null; connected = false; stopTimers();
+      if (e.code === 4000) { // the same tab identity connected elsewhere (e.g. a duplicated tab)
+        addSystem("Disconnected: this room was opened in another tab.");
+        endSession(false);
+        return setStatus("Disconnected", "bad");
       }
-      sendResponse({ok:true});
-    } catch(e) { sendResponse({ok:false,error:e.message}); }
-    return true;
-  });
+      scheduleReconnect();
+    };
+    sock.onerror = () => {}; // onclose follows
+  }
+
+  function scheduleReconnect() {
+    if (!session) return;
+    if (!session.joinedOnce) { failJoin("Could not reach the ARY Party server. It may be waking up — try again in a minute."); return; }
+    setStatus("Reconnecting…", "pending");
+    reconnectTimer = setTimeout(() => connect({ type: "join", room: session.room }), reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+  }
+
+  function onMessage(msg) {
+    switch (msg.type) {
+      case "time": return onTime(msg);
+      case "joined": return onJoined(msg);
+      case "sync": return onSync(msg);
+      case "chat": return addChat(msg);
+      case "peer": return onPeer(msg);
+      case "error": return onServerError(msg);
+    }
+  }
+
+  function onJoined(msg) {
+    connected = true; reconnectDelay = 1000;
+    me = msg.you; leaderId = msg.leaderId; members = msg.members || [];
+    const first = !session.joinedOnce, rejoinAfterReload = session.joinedOnce && !ui.chat.childElementCount;
+    // Keep the assigned name (e.g. Guest-XXXX) so reconnects and reloads don't rename this person.
+    session.room = msg.room; session.name = me.name; session.joinedOnce = true; saveSession();
+    roomSeq = msg.seq; roomState = msg.state; awaitingEchoUntil = 0;
+    renderRoom();
+    setStatus("Connected", "ok");
+    if (first && creating) addSystem(`Room created. Share the code ${msg.room} with your friends.`);
+    else if (first || rejoinAfterReload) addSystem(`You joined as ${me.name}.`);
+    else addSystem("Reconnected.");
+    creating = false;
+    heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_MS);
+    watchVideo();
+    if (video) roomState ? applyRoomState(roomState, COMMAND_TOLERANCE) : sendInit();
+    if (pendingJoin) { clearTimeout(pendingJoin.timer); pendingJoin.resolve({ ok: true, room: msg.room, name: me.name }); pendingJoin = null; }
+  }
+
+  function onSync(msg) {
+    if (!msg.state || msg.seq < roomSeq) return;
+    if (msg.kind === "heartbeat") {
+      if (msg.seq !== roomSeq || Date.now() < awaitingEchoUntil) return;
+      roomState = msg.state;
+      // While paused a seek is cheap, so line frames up closely; while playing, avoid needless rebuffering.
+      return applyRoomState(roomState, roomState.paused ? COMMAND_TOLERANCE : HEARTBEAT_TOLERANCE);
+    }
+    roomSeq = msg.seq; roomState = msg.state;
+    if (me && msg.by === me.id) awaitingEchoUntil = 0;
+    const who = me && msg.by === me.id ? "You" : msg.name;
+    const t = fmt(msg.state.time);
+    const text = { play: `${who} pressed play at ${t}`, pause: `${who} paused at ${t}`, seek: `${who} jumped to ${t}`,
+      rate: `${who} set speed to ${msg.state.rate}×` }[msg.action];
+    if (text) addSystem(text);
+    applyRoomState(roomState, COMMAND_TOLERANCE);
+  }
+
+  function onPeer(msg) {
+    members = msg.members || members; leaderId = msg.leaderId;
+    renderMembers();
+    if (!msg.rejoined) addSystem(`${msg.name} ${msg.joined ? "joined" : "left"}.`);
+    if (msg.promoted) addSystem(isLeader() ? "You are now the host." : `${msg.promoted} is now the host.`);
+  }
+
+  function onServerError(msg) {
+    if (!connected && ["room_not_found", "room_full", "bad_code"].includes(msg.code)) {
+      if (pendingJoin) return failJoin(msg.message);
+      addSystem(msg.message || "The room has closed.");
+      endSession(false);
+      setStatus("Room closed", "bad");
+      return;
+    }
+    addSystem(msg.message || "Something went wrong.");
+  }
+
+  function failJoin(message) {
+    if (pendingJoin) { clearTimeout(pendingJoin.timer); pendingJoin.reject(new Error(message)); pendingJoin = null; }
+    addSystem(message);
+    endSession(false);
+    setStatus("Not connected", "bad");
+  }
+
+  /** Closes the connection. `leave` tells the room we left; otherwise this tab may rejoin later. */
+  function stopConnection(leave) {
+    clearTimeout(reconnectTimer);
+    clearInterval(videoTimer); videoTimer = null;
+    stopTimers();
+    if (leave) send({ type: "leave" });
+    dropSocket();
+    bindVideo(null);
+    connected = false; me = null; leaderId = null; members = []; roomState = null; roomSeq = 0;
+  }
+
+  function endSession(leave = true) { stopConnection(leave); session = null; creating = false; saveSession(); }
+
+  function start(intent, name) {
+    if (!SERVER || SERVER.includes("YOUR-SERVER-HOST")) {
+      throw new Error("Server not configured. Follow the README to deploy the ARY Party server and set config.js.");
+    }
+    if (pendingJoin) failJoin("Cancelled.");
+    endSession(true);
+    session = { room: intent.room || null, name: cleanName(name), joinedOnce: false };
+    creating = intent.type === "create";
+    ensureUI();
+    ui.chat.textContent = "";
+    renderRoom();
+    videoTimer = setInterval(watchVideo, 1000);
+    return new Promise((resolve, reject) => {
+      pendingJoin = { resolve, reject, timer: setTimeout(() => failJoin("Timed out reaching the server. It may be waking up — try again in a minute."), JOIN_TIMEOUT_MS) };
+      connect(intent);
+    });
+  }
+
+  function resume(saved) {
+    session = saved;
+    ensureUI();
+    renderRoom();
+    videoTimer = setInterval(watchVideo, 1000);
+    connect({ type: "join", room: session.room });
+  }
+
+  function leave() { endSession(true); removeUI(); }
+
+  /* ---------------- sidebar UI ---------------- */
+
+  const CSS = `
+    :host{all:initial}
+    *{box-sizing:border-box;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+    [hidden]{display:none!important}
+    button{font:inherit;border:0;cursor:pointer;color:inherit;background:none}
+    .side{position:fixed;top:0;right:0;width:${SIDEBAR_WIDTH}px;height:100vh;display:flex;flex-direction:column;
+      background:#10131b;color:#f4f6fb;border-left:1px solid #2a3142;font-size:13px;box-shadow:-8px 0 30px #0006;
+      transition:transform .2s ease}
+    .collapsed .side{transform:translateX(100%);box-shadow:none}
+    .tab{position:fixed;top:50%;right:0;transform:translateY(-50%);width:34px;height:64px;border-radius:12px 0 0 12px;
+      background:#6d5dfc;color:#fff;font-size:15px;display:none;align-items:center;justify-content:center;box-shadow:-4px 0 18px #0007}
+    .collapsed .tab{display:flex}
+    .badge{position:absolute;top:-6px;left:-6px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#ef4444;
+      font-size:11px;font-weight:700;display:grid;place-items:center}
+    header{display:flex;align-items:center;gap:10px;padding:14px;border-bottom:1px solid #232a39}
+    .logo{width:32px;height:32px;border-radius:10px;background:#6d5dfc;display:grid;place-items:center;font-size:14px;flex:none}
+    .title{flex:1;min-width:0}.title b{font-size:15px}
+    .status{display:flex;align-items:center;gap:6px;color:#9ba4b5;font-size:11px;margin-top:2px}
+    .dot{width:7px;height:7px;border-radius:50%;background:#6b7280}.dot.ok{background:#4ade80}.dot.pending{background:#fbbf24}.dot.bad{background:#f87171}
+    .icon{width:30px;height:30px;border-radius:8px;background:#1a2030;font-size:16px;color:#c8ced9}
+    .icon:hover{background:#252c3e}
+    .room{padding:12px 14px;border-bottom:1px solid #232a39}
+    .code-row{display:flex;align-items:center;gap:8px}
+    .label{font-size:10px;color:#9ba4b5;letter-spacing:1px}
+    .code{flex:1;font-size:17px;letter-spacing:3px}
+    .small{padding:5px 10px;border-radius:7px;background:#1a2030;border:1px solid #343b4c;font-size:11px;font-weight:600}
+    .small:hover{background:#252c3e}
+    .members{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+    .chip{padding:3px 8px;border-radius:20px;background:#1a2030;border:1px solid #2f3647;font-size:11px;color:#dbe0ea;max-width:100%;
+      overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .chip.me{border-color:#6d5dfc}.chip em{font-style:normal;color:#a5b4fc;margin-left:4px}
+    .hint{margin:8px 0 0;color:#778195;font-size:11px}
+    .blocked{margin:10px 14px 0;padding:9px 10px;border-radius:9px;background:#3a2f12;border:1px solid #6b5a1e;color:#fde68a;
+      display:flex;align-items:center;gap:8px;font-size:12px}
+    .blocked span{flex:1}
+    .chat{flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+    .sys{align-self:center;text-align:center;color:#8590a3;font-size:11px;padding:2px 6px}
+    .msg{align-self:flex-start;max-width:85%;background:#1c2333;padding:7px 10px;border-radius:10px 10px 10px 3px;overflow-wrap:anywhere;line-height:1.4}
+    .msg.mine{align-self:flex-end;background:#3b3398;border-radius:10px 10px 3px 10px}
+    .msg small{display:block;color:#a5b4fc;font-size:10px;margin-bottom:2px}.msg.mine small{color:#d4cffd}
+    .composer{display:flex;gap:6px;padding:10px 14px;border-top:1px solid #232a39}
+    .composer input{flex:1;min-width:0;background:#1a2030;border:1px solid #343b4c;color:#fff;border-radius:9px;padding:9px 10px;font:13px system-ui;outline:none}
+    .composer input:focus{border-color:#6d5dfc}
+    .composer button{padding:0 14px;border-radius:9px;background:#6d5dfc;color:#fff;font-weight:600}
+    footer{display:flex;align-items:center;justify-content:space-between;padding:8px 14px 12px;color:#778195;font-size:11px}
+    .link{color:#ffb5c2;font-size:11px;padding:4px 0}.link:hover{text-decoration:underline}
+  `;
+
+  function ensureUI() {
+    if (ui) return;
+    const host = document.createElement("div");
+    host.id = "ary-party-root";
+    host.style.cssText = "all:initial;position:fixed;top:0;right:0;width:0;height:0;z-index:2147483647";
+    const root = host.attachShadow({ mode: "open" });
+    root.innerHTML = `
+      <style>${CSS}</style>
+      <div class="wrap">
+        <button class="tab" title="Open ARY Party chat">▶<span class="badge" hidden></span></button>
+        <aside class="side">
+          <header>
+            <div class="logo">▶</div>
+            <div class="title"><b>ARY Party</b><div class="status"><i class="dot"></i><span class="status-text">Not connected</span></div></div>
+            <button class="icon collapse" title="Hide sidebar">»</button>
+          </header>
+          <section class="room">
+            <div class="code-row"><span class="label">ROOM</span><strong class="code">—</strong><button class="small copy">Copy</button></div>
+            <div class="members"></div>
+            <p class="hint">Anyone in the room can play, pause, seek or change speed.</p>
+          </section>
+          <div class="blocked" hidden><span>Your browser blocked playback.</span><button class="small resume">Click to sync</button></div>
+          <div class="chat" role="log" aria-live="polite"></div>
+          <form class="composer"><input maxlength="500" placeholder="Say something…" autocomplete="off"><button>Send</button></form>
+          <footer><span class="you"></span><button class="link leave">Leave room</button></footer>
+        </aside>
+      </div>`;
+    const $ = s => root.querySelector(s);
+    ui = { host, root, wrap: $(".wrap"), chat: $(".chat"), input: $(".composer input"), code: $(".code"), members: $(".members"),
+      statusText: $(".status-text"), dot: $(".dot"), badge: $(".badge"), blocked: $(".blocked"), you: $(".you"), copy: $(".copy") };
+
+    $(".collapse").onclick = () => setCollapsed(true);
+    $(".tab").onclick = () => setCollapsed(false);
+    $(".leave").onclick = leave;
+    $(".resume").onclick = () => applyRoomState(roomState, COMMAND_TOLERANCE);
+    ui.copy.onclick = async () => {
+      if (!session?.room) return;
+      try { await navigator.clipboard.writeText(session.room); ui.copy.textContent = "Copied"; }
+      catch { ui.copy.textContent = "Copy failed"; }
+      setTimeout(() => { if (ui) ui.copy.textContent = "Copy"; }, 1500);
+    };
+    $(".composer").onsubmit = e => {
+      e.preventDefault();
+      const message = ui.input.value.trim();
+      if (!message || !connected) return;
+      send({ type: "chat", message });
+      ui.input.value = "";
+    };
+    // Keep the site's keyboard shortcuts (space = pause, f = fullscreen…) from firing while typing.
+    for (const ev of ["keydown", "keyup", "keypress"]) ui.input.addEventListener(ev, e => e.stopPropagation());
+
+    const style = document.createElement("style");
+    style.id = "ary-party-page-style";
+    style.textContent = `html.ary-party-open{margin-right:${SIDEBAR_WIDTH}px!important}`;
+    ui.pageStyle = style;
+    document.documentElement.append(style, host);
+    document.addEventListener("fullscreenchange", placeUI);
+
+    try {
+      chrome.storage.local.get(COLLAPSED_KEY).then(v => { if (ui) setCollapsed(!!v[COLLAPSED_KEY], false); }, () => setCollapsed(false, false));
+    } catch { setCollapsed(false, false); }
+  }
+
+  function removeUI() {
+    if (!ui) return;
+    document.removeEventListener("fullscreenchange", placeUI);
+    ui.host.remove(); ui.pageStyle.remove();
+    document.documentElement.classList.remove("ary-party-open");
+    ui = null;
+    window.dispatchEvent(new Event("resize"));
+  }
+
+  // The sidebar pushes the page aside so it doesn't cover the player. In fullscreen it moves into the
+  // fullscreen element (when possible) and overlays the video instead.
+  function placeUI() {
+    if (!ui) return;
+    const fs = document.fullscreenElement;
+    const parent = fs && fs.tagName !== "VIDEO" ? fs : document.documentElement;
+    if (ui.host.parentNode !== parent) parent.append(ui.host);
+    const push = !collapsed && !fs;
+    if (document.documentElement.classList.contains("ary-party-open") !== push) {
+      document.documentElement.classList.toggle("ary-party-open", push);
+      window.dispatchEvent(new Event("resize")); // let the player re-measure itself
+    }
+  }
+
+  function setCollapsed(value, persist = true) {
+    collapsed = value;
+    if (!ui) return;
+    ui.wrap.classList.toggle("collapsed", collapsed);
+    if (!collapsed) { unread = 0; ui.badge.hidden = true; }
+    placeUI();
+    if (persist) try { chrome.storage.local.set({ [COLLAPSED_KEY]: collapsed }); } catch {}
+  }
+
+  function setStatus(text, kind) {
+    if (!ui) return;
+    ui.statusText.textContent = text;
+    ui.dot.className = `dot ${kind || ""}`;
+  }
+
+  function showBlocked(show) { if (ui) ui.blocked.hidden = !show; }
+
+  function renderRoom() {
+    if (!ui) return;
+    ui.code.textContent = session?.room || "—";
+    ui.you.textContent = me ? `You are ${me.name}` : "";
+    renderMembers();
+  }
+
+  function renderMembers() {
+    if (!ui) return;
+    ui.members.textContent = "";
+    for (const m of members) {
+      const chip = document.createElement("span");
+      chip.className = "chip" + (me && m.id === me.id ? " me" : "");
+      chip.textContent = m.name + (me && m.id === me.id ? " (you)" : "");
+      if (m.id === leaderId) { const tag = document.createElement("em"); tag.textContent = "host"; chip.append(tag); }
+      ui.members.append(chip);
+    }
+  }
+
+  function appendToChat(el) {
+    if (!ui) return;
+    const atBottom = ui.chat.scrollHeight - ui.chat.scrollTop - ui.chat.clientHeight < 40;
+    ui.chat.append(el);
+    while (ui.chat.childElementCount > 300) ui.chat.firstElementChild.remove();
+    if (atBottom) ui.chat.scrollTop = ui.chat.scrollHeight;
+  }
+
+  function addSystem(text) {
+    const el = document.createElement("div");
+    el.className = "sys";
+    el.textContent = text;
+    appendToChat(el);
+  }
+
+  function addChat(msg) {
+    const mine = !!me && msg.from === me.id;
+    const el = document.createElement("div");
+    el.className = "msg" + (mine ? " mine" : "");
+    const who = document.createElement("small");
+    const at = new Date(msg.at || Date.now());
+    who.textContent = `${mine ? "You" : msg.name || "Guest"} · ${at.getHours()}:${String(at.getMinutes()).padStart(2, "0")}`;
+    const body = document.createElement("div");
+    body.textContent = msg.message;
+    el.append(who, body);
+    appendToChat(el);
+    if (collapsed && !mine && ui) { unread += 1; ui.badge.textContent = unread > 99 ? "99+" : String(unread); ui.badge.hidden = false; }
+  }
+
+  /* ---------------- popup bridge & lifecycle ---------------- */
+
+  function status() {
+    return { ok: true, inRoom: !!session, connected, room: session?.room || null, name: me?.name || session?.name || null,
+      members: members.length };
+  }
+
+  function onRuntimeMessage(msg, sender, sendResponse) {
+    if (msg?.kind !== "ARY_PARTY_COMMAND") return;
+    if (msg.action === "status") { sendResponse(status()); return; }
+    if (msg.action === "leave") { leave(); sendResponse({ ok: true }); return; }
+    if (msg.action === "create" || msg.action === "join") {
+      let joining;
+      try { joining = start(msg.action === "create" ? { type: "create" } : { type: "join", room: msg.room }, msg.name); }
+      catch (e) { sendResponse({ ok: false, error: e.message }); return; }
+      if (collapsed) setCollapsed(false);
+      joining.then(sendResponse, e => sendResponse({ ok: false, error: e.message }));
+      return true; // respond asynchronously
+    }
+  }
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+
+  // Replaced by a newer copy: close quietly but keep the session so the new copy can rejoin.
+  document.addEventListener(TEARDOWN_EVENT, () => {
+    stopConnection(false); removeUI();
+    try { chrome.runtime.onMessage.removeListener(onRuntimeMessage); } catch {}
+  }, { once: true });
+
+  // Rejoin automatically after a page reload or in-tab navigation.
+  const saved = loadSession();
+  if (saved?.room && saved.joinedOnce && SERVER) resume(saved);
 })();
