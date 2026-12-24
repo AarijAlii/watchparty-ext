@@ -68,6 +68,8 @@ async function startRoom(action, extra) {
   }
 }
 
+// Saved as it is typed, so invite links opened later join with this name.
+$("name").addEventListener("input", () => chrome.storage.local.set({ [NAME_KEY]: $("name").value.trim() }));
 $("create").addEventListener("click", () => startRoom("create"));
 $("join").addEventListener("click", () => {
   const code = $("room").value.trim().toUpperCase();

@@ -152,6 +152,20 @@
     }
   }
 
+  // ARY Plus pauses its player when the window is minimized or the tab is hidden, and plays it again on
+  // return. In a room, playback follows the room instead. The first listener runs before the site's
+  // handler and the second right after it, so the site's change is undone before it takes effect (and
+  // is never mistaken for this person pausing the room).
+  let pausedBeforeHide = null;
+  function beforeVisibilityChange() { pausedBeforeHide = session && video ? video.paused : null; }
+  function afterVisibilityChange() {
+    if (pausedBeforeHide === null || !video || video.paused === pausedBeforeHide) return;
+    if (pausedBeforeHide) video.pause();
+    else video.play().catch(() => {}); // if refused, the next heartbeat retries
+  }
+  window.addEventListener("visibilitychange", beforeVisibilityChange, true);
+  window.addEventListener("visibilitychange", afterVisibilityChange);
+
   function sendCommand(action) {
     if (!video) return;
     roomState = localState();
@@ -240,7 +254,7 @@
     roomSeq = msg.seq; roomState = msg.state; awaitingEchoUntil = 0;
     renderRoom();
     setStatus("Connected", "ok");
-    if (first && creating) addSystem("Room created. Click \"Copy invite link\" and send it to your friends: it opens this episode and invites them in.");
+    if (first && creating) addSystem("Room created. Click \"Copy invite link\" and send it to your friends: it opens this episode and joins them to the room.");
     else if (first || rejoinAfterReload) addSystem(`You joined as ${me.name}.`);
     else addSystem("Reconnected.");
     creating = false;
@@ -614,6 +628,9 @@
   // Replaced by a newer copy: close quietly but keep the session so the new copy can rejoin.
   document.addEventListener(TEARDOWN_EVENT, () => {
     stopConnection(false); removeUI();
+    window.removeEventListener("visibilitychange", beforeVisibilityChange, true);
+    window.removeEventListener("visibilitychange", afterVisibilityChange);
+    window.removeEventListener("hashchange", joinFromLink);
     try { chrome.runtime.onMessage.removeListener(onRuntimeMessage); } catch {}
   }, { once: true });
 
@@ -630,13 +647,33 @@
   }
   function hideInvite() { if (!ui) return; ui.wrap.classList.remove("inviting"); ui.invite.hidden = true; }
 
-  // Opened from an invite link (…#aryparty=CODE): offer to join. Otherwise rejoin after a reload.
-  const saved = loadSession();
-  const invited = INVITE_RE.exec(location.hash);
-  if (invited) {
+  // Opened from an invite link (…#aryparty=CODE): join straight away with the saved name, or as a
+  // guest. If joining fails, the invite form offers another try. Returns false if there is no invite.
+  function joinFromLink() {
+    const invited = INVITE_RE.exec(location.hash);
+    if (!invited) return false;
     const code = invited[1].toUpperCase();
     history.replaceState(history.state, "", location.href.replace(INVITE_RE, "").replace(/#$/, ""));
-    if (saved?.room === code && saved.joinedOnce && SERVER) resume(saved);
-    else showInvite(code);
-  } else if (saved?.room && saved.joinedOnce && SERVER) resume(saved);
+    if (session?.room === code) return true; // already in (or joining) this room
+    const saved = loadSession();
+    if (!session && saved?.room === code && saved.joinedOnce && SERVER) { resume(saved); return true; }
+    (async () => {
+      let name = "";
+      try { name = (await chrome.storage.local.get(NAME_KEY))[NAME_KEY] || ""; } catch {}
+      try { await start({ type: "join", room: code }, name); }
+      catch (e) {
+        if (session) return; // the person has started or joined another room meanwhile
+        showInvite(code);
+        setStatus(e.message, "bad");
+      }
+    })();
+    return true;
+  }
+  // Also handles a link pasted into a tab that already has the episode open (no page load happens).
+  window.addEventListener("hashchange", joinFromLink);
+
+  if (!joinFromLink()) {
+    const saved = loadSession();
+    if (saved?.room && saved.joinedOnce && SERVER) resume(saved);
+  }
 })();
