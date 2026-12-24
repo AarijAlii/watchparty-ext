@@ -65,7 +65,7 @@ Also add your deployed host to `host_permissions` in `extension/manifest.json`, 
 2. They send the link privately. It looks like the episode's own address with `#aryparty=CODE` added.
 3. Friends who have the extension open the link. It takes them to the same episode, and the sidebar asks for an optional name (blank shows up as `Guest-XXXX`) before they click **Join room**. Joining with the code in the popup still works too.
 4. Each person still needs to be signed in to ARY Plus in their own browser.
-5. The ARY Party sidebar opens on the right of the episode page and pushes the page aside. Click **»** to collapse it to a small tab (with an unread-message badge) and click the tab to open it again. In fullscreen it overlays the player.
+5. The ARY Party sidebar opens on the right of the episode page and pushes the page aside. Click **»** to collapse it to a small tab (with an unread-message badge) and click the tab to open it again. In fullscreen the video shrinks to make room for it, and collapsing it gives the video the full screen again.
 6. Anyone presses play, pause or seeks and everyone follows. Chat is in the sidebar.
 7. Reloading the page rejoins the room automatically. Brief network drops reconnect on their own.
 

@@ -466,7 +466,11 @@
 
     const style = document.createElement("style");
     style.id = "ary-party-page-style";
-    style.textContent = `html.ary-party-open{margin-right:${SIDEBAR_WIDTH}px!important}`;
+    // In fullscreen the browser forces width:100%, so margins and widths are ignored. A border still
+    // takes space away from everything inside, including absolutely positioned video and controls.
+    style.textContent = `html.ary-party-open{margin-right:${SIDEBAR_WIDTH}px!important}
+      [data-ary-party-fs]{box-sizing:border-box!important;border-right:${SIDEBAR_WIDTH}px solid #000!important}
+      [data-ary-party-fit]{min-width:0!important;max-width:calc(100vw - ${SIDEBAR_WIDTH}px)!important}`;
     ui.pageStyle = style;
     document.documentElement.append(style, host);
     document.addEventListener("fullscreenchange", placeUI);
@@ -479,24 +483,45 @@
   function removeUI() {
     if (!ui) return;
     document.removeEventListener("fullscreenchange", placeUI);
+    clearFullscreenFit();
     ui.host.remove(); ui.pageStyle.remove();
     document.documentElement.classList.remove("ary-party-open");
     ui = null;
     window.dispatchEvent(new Event("resize"));
   }
 
-  // The sidebar pushes the page aside so it doesn't cover the player. In fullscreen it moves into the
-  // fullscreen element (when possible) and overlays the video instead.
+  const FS_ATTR = "data-ary-party-fs", FIT_ATTR = "data-ary-party-fit";
+
+  function clearFullscreenFit() {
+    for (const attr of [FS_ATTR, FIT_ATTR]) document.querySelectorAll(`[${attr}]`).forEach(el => el.removeAttribute(attr));
+  }
+
+  // Some players size the video from the whole screen (100vw or fixed pixels) instead of from their
+  // container. Cap whatever still reaches under the sidebar.
+  function fitFullscreenVideo() {
+    const fs = document.fullscreenElement;
+    if (!ui || collapsed || !fs || !video || !fs.contains(video)) return;
+    const limit = window.innerWidth - SIDEBAR_WIDTH + 1;
+    const chain = [];
+    for (let el = video; el && el !== fs; el = el.parentElement) chain.unshift(el);
+    for (const el of chain) if (el.getBoundingClientRect().right > limit) el.setAttribute(FIT_ATTR, "");
+  }
+
+  // The sidebar always sits beside the player: it pushes the page aside normally, and in fullscreen it
+  // moves into the fullscreen element and takes space from it. Only when the site makes the bare
+  // <video> fullscreen can nothing be shown next to it.
   function placeUI() {
     if (!ui) return;
-    const fs = document.fullscreenElement;
-    const parent = fs && fs.tagName !== "VIDEO" ? fs : document.documentElement;
+    const root = document.documentElement, fs = document.fullscreenElement;
+    const parent = fs && fs.tagName !== "VIDEO" ? fs : root;
     if (ui.host.parentNode !== parent) parent.append(ui.host);
-    const push = !collapsed && !fs;
-    if (document.documentElement.classList.contains("ary-party-open") !== push) {
-      document.documentElement.classList.toggle("ary-party-open", push);
-      window.dispatchEvent(new Event("resize")); // let the player re-measure itself
-    }
+    const pushPage = !collapsed && (!fs || fs === root);
+    const pushFullscreen = !collapsed && fs && parent === fs && fs !== root;
+    clearFullscreenFit();
+    root.classList.toggle("ary-party-open", pushPage);
+    if (pushFullscreen) fs.setAttribute(FS_ATTR, "");
+    window.dispatchEvent(new Event("resize")); // let the player re-measure itself
+    if (!collapsed && fs) { requestAnimationFrame(fitFullscreenVideo); setTimeout(fitFullscreenVideo, 400); }
   }
 
   function setCollapsed(value, persist = true) {
