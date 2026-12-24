@@ -41,9 +41,10 @@ function uniqueName(room, wanted, selfId) {
 const members = room => [...room.peers.values()].map(p => ({ id: p.id, name: p.name }));
 
 /** Validates a client-supplied playback state. `at` is the client's estimate of server time. */
-function cleanState(s) {
+function cleanState(s, fallbackRate = 1) {
   if (!s || typeof s.time !== "number" || !Number.isFinite(s.time) || s.time < 0 || s.time > 1e6) return null;
-  const rate = typeof s.rate === "number" && Number.isFinite(s.rate) ? Math.min(4, Math.max(0.25, s.rate)) : 1;
+  // Out-of-range speeds (players use 0 while scrubbing) keep the current room speed instead of being clamped.
+  const rate = typeof s.rate === "number" && s.rate >= 0.25 && s.rate <= 4 ? s.rate : fallbackRate;
   const now = Date.now();
   // Trust the client's (clock-corrected) timestamp only if it is plausible; otherwise use arrival time.
   const at = typeof s.at === "number" && Math.abs(s.at - now) < 5000 ? Math.min(s.at, now) : now;
@@ -141,7 +142,7 @@ wss.on("connection", ws => {
       // Any member may play / pause / seek / change speed. Last action wins.
       const action = ACTIONS.has(msg.action) ? msg.action : "seek";
       if (action === "init" && room.state) return; // initial state only seeds an empty room
-      const state = cleanState(msg.state);
+      const state = cleanState(msg.state, room.state ? room.state.rate : 1);
       if (!state) return;
       room.seq += 1;
       room.state = state;
@@ -151,7 +152,7 @@ wss.on("connection", ws => {
       // timeline of the current state: stale heartbeats (sent before the leader saw the latest
       // command) are dropped so they can never undo someone else's pause/seek.
       if (ws.id !== room.leaderId || !room.state || msg.seq !== room.seq) return;
-      const state = cleanState(msg.state);
+      const state = cleanState(msg.state, room.state.rate);
       if (!state || state.paused !== room.state.paused || state.rate !== room.state.rate) return;
       room.state = state;
       broadcast(room, { type: "sync", kind: "heartbeat", seq: room.seq, state }, ws);

@@ -26,12 +26,20 @@ async function command(action, extra = {}) {
   }
 }
 
-function showRoom(code, statusText) {
+let inviteLink = null;
+function showRoom(code, statusText, link) {
   connect.hidden = true; active.hidden = false;
   $("roomcode").textContent = code || "…";
+  inviteLink = link || null;
+  $("link").textContent = inviteLink || "";
   $("status").textContent = statusText;
 }
-function showConnect() { active.hidden = true; connect.hidden = false; $("copy").textContent = "Copy"; }
+function showConnect() { active.hidden = true; connect.hidden = false; $("copylink").textContent = "Copy invite link"; }
+async function copyLink() {
+  if (!inviteLink) return false;
+  try { await navigator.clipboard.writeText(inviteLink); $("copylink").textContent = "Invite link copied!"; return true; }
+  catch { $("copylink").textContent = "Copy failed - select the link below"; return false; }
+}
 
 function setBusy(busy, label) {
   for (const id of ["create", "join"]) $(id).disabled = busy;
@@ -49,7 +57,9 @@ async function startRoom(action, extra) {
     if (!result?.ok) throw new Error(result?.error || "Could not connect to the room.");
     await chrome.storage.local.set({ [ROOM_KEY]: result.room });
     $("error").textContent = "";
-    showRoom(result.room, `Connected as ${result.name}`);
+    const status = await command("status").catch(() => null);
+    showRoom(result.room, `Connected as ${result.name}`, status?.link);
+    if (action === "create") await copyLink();
   } catch (e) {
     $("error").textContent = e.message;
   } finally {
@@ -65,10 +75,7 @@ $("join").addEventListener("click", () => {
   startRoom("join", { room: code });
 });
 $("room").addEventListener("keydown", e => { if (e.key === "Enter") $("join").click(); });
-$("copy").addEventListener("click", async () => {
-  await navigator.clipboard.writeText($("roomcode").textContent);
-  $("copy").textContent = "Copied";
-});
+$("copylink").addEventListener("click", copyLink);
 $("leave").addEventListener("click", async () => {
   try { await command("leave"); } catch {}
   showConnect();
@@ -83,7 +90,7 @@ $("leave").addEventListener("click", async () => {
     const s = await command("status");
     if (s?.inRoom) {
       const who = s.name ? ` as ${s.name}` : "";
-      showRoom(s.room, s.connected ? `Connected${who} · ${s.members} in room` : `Reconnecting${who}…`);
+      showRoom(s.room, s.connected ? `Connected${who} · ${s.members} in room` : `Reconnecting${who}…`, s.link);
     }
   } catch {}
 })();

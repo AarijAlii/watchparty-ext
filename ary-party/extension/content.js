@@ -35,12 +35,24 @@
   const serverNow = () => Date.now() + clockOffset;
   const isLeader = () => !!me && leaderId === me.id;
   const userInitiated = () => !navigator.userActivation || navigator.userActivation.isActive;
+  // Players briefly set odd speeds (e.g. 0 while scrubbing / fast-forwarding); never share those.
+  const validRate = r => typeof r === "number" && r >= 0.25 && r <= 4;
   const cleanName = n => String(n || "").replace(/\s+/g, " ").trim().slice(0, 24);
 
   function fmt(t) {
     t = Math.max(0, Math.floor(t || 0));
     const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = String(t % 60).padStart(2, "0");
     return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+  }
+
+  const NAME_KEY = "aryPartyName";
+  const INVITE_RE = /[#&]aryparty=([A-Za-z0-9]{6})/;
+  /** Link to this episode that opens it and invites the person into the room. */
+  function inviteLink(code = session?.room) {
+    if (!code) return null;
+    const u = new URL(location.href);
+    u.hash = `aryparty=${code}`;
+    return u.href;
   }
 
   function loadSession() { try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null"); } catch { return null; } }
@@ -94,13 +106,13 @@
   }
 
   function localState() {
-    return { time: video.currentTime, paused: video.paused, rate: video.playbackRate, at: serverNow() };
+    return { time: video.currentTime, paused: video.paused, rate: validRate(video.playbackRate) ? video.playbackRate : roomState?.rate || 1, at: serverNow() };
   }
 
   async function applyRoomState(state, tolerance) {
     const v = video;
     if (!v || !state) return;
-    if (Math.abs(v.playbackRate - state.rate) > 0.001) v.playbackRate = state.rate;
+    if (validRate(state.rate) && Math.abs(v.playbackRate - state.rate) > 0.001) v.playbackRate = state.rate;
     let target = expectedTime(state);
     if (Number.isFinite(v.duration)) target = Math.min(target, Math.max(0, v.duration - 0.25));
     if (Math.abs(v.currentTime - target) > tolerance) {
@@ -128,7 +140,7 @@
       clearTimeout(seekTimer); seekTimer = null; // play/pause carries the position anyway
       sendCommand(video.paused ? "pause" : "play");
     } else if (e.type === "ratechange") {
-      if (roomState && Math.abs(roomState.rate - video.playbackRate) < 0.001) return;
+      if (!validRate(video.playbackRate) || (roomState && Math.abs(roomState.rate - video.playbackRate) < 0.001)) return;
       sendCommand("rate");
     } else if (e.type === "seeked") {
       clearTimeout(seekTimer); // dragging the scrubber fires many seeks; send the last one
@@ -228,7 +240,7 @@
     roomSeq = msg.seq; roomState = msg.state; awaitingEchoUntil = 0;
     renderRoom();
     setStatus("Connected", "ok");
-    if (first && creating) addSystem(`Room created. Share the code ${msg.room} with your friends.`);
+    if (first && creating) addSystem("Room created. Click \"Copy invite link\" and send it to your friends: it opens this episode and invites them in.");
     else if (first || rejoinAfterReload) addSystem(`You joined as ${me.name}.`);
     else addSystem("Reconnected.");
     creating = false;
@@ -303,6 +315,7 @@
     session = { room: intent.room || null, name: cleanName(name), joinedOnce: false };
     creating = intent.type === "create";
     ensureUI();
+    hideInvite();
     ui.chat.textContent = "";
     renderRoom();
     videoTimer = setInterval(watchVideo, 1000);
@@ -368,6 +381,14 @@
     .composer input{flex:1;min-width:0;background:#1a2030;border:1px solid #343b4c;color:#fff;border-radius:9px;padding:9px 10px;font:13px system-ui;outline:none}
     .composer input:focus{border-color:#6d5dfc}
     .composer button{padding:0 14px;border-radius:9px;background:#6d5dfc;color:#fff;font-weight:600}
+    .primary{display:block;width:100%;margin-top:10px;padding:8px 10px;border-radius:9px;background:#6d5dfc;color:#fff;font-weight:600}
+    .primary:hover{background:#5b4be8}
+    .invite{padding:18px 14px;display:flex;flex-direction:column;gap:10px;line-height:1.5}
+    .invite p{margin:0}.invite strong{letter-spacing:2px}
+    .invite label{display:flex;flex-direction:column;gap:6px;color:#c8ced9;font-size:12px}.invite label span{color:#778195}
+    .invite input{background:#1a2030;border:1px solid #343b4c;color:#fff;border-radius:9px;padding:9px 10px;font:13px system-ui;outline:none}
+    .invite input:focus{border-color:#6d5dfc}.invite .link{align-self:center;color:#9ba4b5}
+    .inviting .room,.inviting .chat,.inviting .composer,.inviting footer,.inviting .blocked{display:none!important}
     footer{display:flex;align-items:center;justify-content:space-between;padding:8px 14px 12px;color:#778195;font-size:11px}
     .link{color:#ffb5c2;font-size:11px;padding:4px 0}.link:hover{text-decoration:underline}
   `;
@@ -389,10 +410,17 @@
             <button class="icon collapse" title="Hide sidebar">»</button>
           </header>
           <section class="room">
-            <div class="code-row"><span class="label">ROOM</span><strong class="code">—</strong><button class="small copy">Copy</button></div>
+            <div class="code-row"><span class="label">ROOM</span><strong class="code">—</strong><button class="small copy-code">Copy code</button></div>
+            <button class="primary copy">Copy invite link</button>
             <div class="members"></div>
             <p class="hint">Anyone in the room can play, pause, seek or change speed.</p>
           </section>
+          <form class="invite" hidden>
+            <p>You've been invited to watch together in room <strong class="invite-code"></strong>.</p>
+            <label><div>Your name <span>(optional)</span></div><input class="invite-name" maxlength="24" placeholder="Shown as Guest-XXXX if blank" autocomplete="nickname"></label>
+            <button class="primary">Join room</button>
+            <button type="button" class="link dismiss">Not now</button>
+          </form>
           <div class="blocked" hidden><span>Your browser blocked playback.</span><button class="small resume">Click to sync</button></div>
           <div class="chat" role="log" aria-live="polite"></div>
           <form class="composer"><input maxlength="500" placeholder="Say something…" autocomplete="off"><button>Send</button></form>
@@ -401,18 +429,31 @@
       </div>`;
     const $ = s => root.querySelector(s);
     ui = { host, root, wrap: $(".wrap"), chat: $(".chat"), input: $(".composer input"), code: $(".code"), members: $(".members"),
-      statusText: $(".status-text"), dot: $(".dot"), badge: $(".badge"), blocked: $(".blocked"), you: $(".you"), copy: $(".copy") };
+      statusText: $(".status-text"), dot: $(".dot"), badge: $(".badge"), blocked: $(".blocked"), you: $(".you"), copy: $(".copy"), copyCode: $(".copy-code"),
+      invite: $(".invite"), inviteCode: $(".invite-code"), inviteName: $(".invite-name") };
 
     $(".collapse").onclick = () => setCollapsed(true);
     $(".tab").onclick = () => setCollapsed(false);
     $(".leave").onclick = leave;
     $(".resume").onclick = () => applyRoomState(roomState, COMMAND_TOLERANCE);
-    ui.copy.onclick = async () => {
-      if (!session?.room) return;
-      try { await navigator.clipboard.writeText(session.room); ui.copy.textContent = "Copied"; }
-      catch { ui.copy.textContent = "Copy failed"; }
-      setTimeout(() => { if (ui) ui.copy.textContent = "Copy"; }, 1500);
+    const copier = (btn, text, getValue) => async () => {
+      const value = getValue();
+      if (!value) return;
+      try { await navigator.clipboard.writeText(value); btn.textContent = "Copied!"; }
+      catch { btn.textContent = "Copy failed"; }
+      setTimeout(() => { btn.textContent = text; }, 1500);
     };
+    ui.copy.onclick = copier(ui.copy, "Copy invite link", () => inviteLink());
+    ui.copyCode.onclick = copier(ui.copyCode, "Copy code", () => session?.room);
+    ui.invite.onsubmit = e => {
+      e.preventDefault();
+      const code = ui.inviteCode.textContent, name = ui.inviteName.value.trim();
+      try { chrome.storage.local.set({ [NAME_KEY]: name }); } catch {}
+      hideInvite();
+      try { start({ type: "join", room: code }, name).catch(() => {}); }
+      catch (err) { addSystem(err.message); }
+    };
+    $(".dismiss").onclick = removeUI;
     $(".composer").onsubmit = e => {
       e.preventDefault();
       const message = ui.input.value.trim();
@@ -421,7 +462,7 @@
       ui.input.value = "";
     };
     // Keep the site's keyboard shortcuts (space = pause, f = fullscreen…) from firing while typing.
-    for (const ev of ["keydown", "keyup", "keypress"]) ui.input.addEventListener(ev, e => e.stopPropagation());
+    for (const ev of ["keydown", "keyup", "keypress"]) [ui.input, ui.inviteName].forEach(el => el.addEventListener(ev, e => e.stopPropagation()));
 
     const style = document.createElement("style");
     style.id = "ary-party-page-style";
@@ -526,7 +567,7 @@
   /* ---------------- popup bridge & lifecycle ---------------- */
 
   function status() {
-    return { ok: true, inRoom: !!session, connected, room: session?.room || null, name: me?.name || session?.name || null,
+    return { ok: true, inRoom: !!session, connected, room: session?.room || null, link: inviteLink(), name: me?.name || session?.name || null,
       members: members.length };
   }
 
@@ -552,6 +593,25 @@
   }, { once: true });
 
   // Rejoin automatically after a page reload or in-tab navigation.
+  function showInvite(code) {
+    ensureUI();
+    ui.wrap.classList.add("inviting");
+    ui.invite.hidden = false;
+    ui.inviteCode.textContent = code;
+    setStatus("Not joined yet", "pending");
+    setCollapsed(false, false);
+    try { chrome.storage.local.get(NAME_KEY).then(v => { if (ui && !ui.inviteName.value) ui.inviteName.value = v[NAME_KEY] || ""; }, () => {}); } catch {}
+    ui.inviteName.focus();
+  }
+  function hideInvite() { if (!ui) return; ui.wrap.classList.remove("inviting"); ui.invite.hidden = true; }
+
+  // Opened from an invite link (…#aryparty=CODE): offer to join. Otherwise rejoin after a reload.
   const saved = loadSession();
-  if (saved?.room && saved.joinedOnce && SERVER) resume(saved);
+  const invited = INVITE_RE.exec(location.hash);
+  if (invited) {
+    const code = invited[1].toUpperCase();
+    history.replaceState(history.state, "", location.href.replace(INVITE_RE, "").replace(/#$/, ""));
+    if (saved?.room === code && saved.joinedOnce && SERVER) resume(saved);
+    else showInvite(code);
+  } else if (saved?.room && saved.joinedOnce && SERVER) resume(saved);
 })();

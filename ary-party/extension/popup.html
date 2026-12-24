@@ -12,13 +12,15 @@
       <label for="room">Join with room code</label>
       <input id="room" maxlength="6" placeholder="e.g. K7M4Q2">
       <button id="join">Join room</button>
-      <p class="hint">Everyone should open the same ARY Plus episode first.</p>
+      <p class="hint">Open the episode you want to watch, then create a room and send the invite link. Got a link? Just open it, no code needed.</p>
       <p id="error" class="error"></p>
     </section>
     <section id="active" hidden>
-      <div class="roomline"><span>ROOM CODE</span><strong id="roomcode"></strong><button id="copy" title="Copy room code">Copy</button></div>
+      <div class="roomline"><span>ROOM CODE</span><strong id="roomcode"></strong></div>
+      <button id="copylink" class="primary">Copy invite link</button>
+      <p id="link" class="link"></p>
       <p id="status" class="status">Connecting…</p>
-      <p class="hint">Chat and the member list are in the sidebar on the episode page. Anyone in the room can play, pause or seek.</p>
+      <p class="hint">The link opens this episode for your friends and invites them in. Chat is in the sidebar on the page, and anyone can play, pause or seek.</p>
       <button id="leave" class="danger">Leave room</button>
     </section>
     <footer>Room codes are like keys. Only share yours with the people you're watching with.</footer>

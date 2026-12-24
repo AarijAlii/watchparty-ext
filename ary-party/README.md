@@ -61,10 +61,10 @@ Also add your deployed host to `host_permissions` in `extension/manifest.json`, 
 
 ## 4. Start a watch party
 
-1. Everyone opens the same ARY Plus episode in Chrome and signs in separately.
-2. One person opens the extension, optionally types a name, and clicks **Create a room**. The server generates a six-character code. People who leave the name blank show up as `Guest-XXXX`.
-3. They share the code privately.
-4. Friends open the extension, optionally type a name, enter the code, and click **Join room**.
+1. The host opens the ARY Plus episode, opens the extension, optionally types a name, and clicks **Create a room**. The invite link is copied automatically. It is also in the popup and under **Copy invite link** in the sidebar.
+2. They send the link privately. It looks like the episode's own address with `#aryparty=CODE` added.
+3. Friends who have the extension open the link. It takes them to the same episode, and the sidebar asks for an optional name (blank shows up as `Guest-XXXX`) before they click **Join room**. Joining with the code in the popup still works too.
+4. Each person still needs to be signed in to ARY Plus in their own browser.
 5. The ARY Party sidebar opens on the right of the episode page and pushes the page aside. Click **»** to collapse it to a small tab (with an unread-message badge) and click the tab to open it again. In fullscreen it overlays the player.
 6. Anyone presses play, pause or seeks and everyone follows. Chat is in the sidebar.
 7. Reloading the page rejoins the room automatically. Brief network drops reconnect on their own.
